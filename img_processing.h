@@ -18,7 +18,7 @@ int transpose(Image *img);
 
 int gradient(Image *img);
 
-int seam(Image *img, float scale_factor_row, float scale_factor_col);
+int seam(Image *img, float scale_factor_col, float scale_factor_row);
 
 int blend(Image *img_one, Image *img_two, Image **img_blend, float alpha);
 

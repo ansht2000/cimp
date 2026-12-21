@@ -13,6 +13,13 @@ static int clamp(int val, int min, int max) {
     return val;
 }
 
+/* luma
+ * Integer brightness of a pixel, weighted for how the eye sees each channel.
+ */
+static inline uint8_t luma(Pixel p) {
+    return (77 * p.r + 150 * p.g + 29 * p.b) >> 8;
+}
+
 /* grayscale
  * Convert the input image to grayscale.
  * Return 0 if successful.
@@ -23,7 +30,7 @@ int grayscale(Image *img) {
     Pixel *data = img->data;
     // assign the gray value for each pixel
     for (size_t i = 0; i < img_data_length; ++i, ++data) {
-        gray = (77 * data->r + 150 * data->g + 29 * data->b) >> 8;
+        gray = luma(*data);
         data->r = data->g = data->b = gray;
     }
     return 0;
@@ -264,135 +271,141 @@ int gradient(Image *img) {
     return 0;
 }
 
-/* createSeamsAndGradEnergies
- * Create seams and find the gradient energy for each seam
+/* computeEnergy
+ * Fill energy with each pixel's gradient magnitude, |g_x| + |g_y|, from the
+ * same Sobel kernels gradient() uses. Unlike gradient(), border pixels get a
+ * real value: a neighbor that would fall outside the image is replaced by the
+ * nearest pixel inside it. With borders at 0 the cheapest seam would always run
+ * down the first or last column, and carving would just crop the image.
  */
-static void createSeamsAndGradEnergies(Image *grad_img, int **seams, int *grad_energies) {
-    // initialize variables for all the image dimensions
-    int grad_img_rows = grad_img->rows;
-    int grad_img_cols = grad_img->cols;
-    // loop through gradient image in column-major order to create seams
-    // ignores first and last columns because the gradient will be identically 0
-    for (int i = 0; i < grad_img_cols; i++) {
-        for (int j = 1; j < grad_img_rows; j++) {
-            int next_col_index = seams[i][j - 1];
-            // if at the first column of the image, set next_col_index to the second column
-            if (next_col_index == 0) {next_col_index = 1;}
-            // if at the last column of the image, set next_col_index to the second to last column
-            if (next_col_index == grad_img_cols - 1) {next_col_index = grad_img_cols - 2;}
-            int grad_value = (int) grad_img->data[j * grad_img_cols + next_col_index].r;
-            // loop through pixel's bottom three neighbors
-            for (int k = -1; k <= 1; ++k) {
-                // set potential least neighbor column index and overall index in image data
-                int potential_col_index = seams[i][j - 1] + k;
-                int potential_index = j * grad_img_cols + potential_col_index;
-                // if potential index is within the image bounds and grad value is less than neighbors
-                // set column index to that pixel's column and set grad data to that pixel's gray value
-                if (potential_col_index > 0 && potential_col_index < grad_img_cols - 1 && (int) grad_img->data[potential_index].r < grad_value) {
-                    grad_value = (int) grad_img->data[potential_index].r;
-                    next_col_index = potential_col_index;
-                }
-            }
-            // store column index in seams and updated the gradient energy for that seam
-            seams[i][j] = next_col_index;
-            grad_energies[i] += grad_value;
+static void computeEnergy(const uint8_t *gray, int rows, int cols, int *energy) {
+    for (int i = 0; i < rows; i++) {
+        const uint8_t *up = gray + imax(i - 1, 0) * cols;
+        const uint8_t *mid = gray + i * cols;
+        const uint8_t *down = gray + imin(i + 1, rows - 1) * cols;
+        for (int j = 0; j < cols; j++) {
+            const int l = imax(j - 1, 0);
+            const int r = imin(j + 1, cols - 1);
+            const int grad_x = (up[r] + 2 * mid[r] + down[r]) - (up[l] + 2 * mid[l] + down[l]);
+            const int grad_y = (up[l] + 2 * up[j] + up[r]) - (down[l] + 2 * down[j] + down[r]);
+            energy[i * cols + j] = abs(grad_x) + abs(grad_y);
         }
-    }
-    // set columns for the seams in the last two rows to the immediate bottom neighbor
-    for (int i = 0, j = grad_img_rows - 1; i < grad_img_cols; i++) {
-        seams[i][j] = seams[i][j - 1];
     }
 }
 
-/* findLeastEnergySeamAndRemove
- * Remove seam with least gradient energy from input image
+/* cheapestAbove
+ * Of the up-to-three entries of row at columns j - 1, j and j + 1, return the
+ * column of the smallest. Ties go to j, then j - 1.
  */
-static void findLeastEnergySeamAndRemove(Image *img, Image *img_copy, int **seams, int *grad_energies) {
-    // initialize variables for image dimensions and least gradient energy
-    int img_copy_cols = img_copy->cols;
-    int img_rows = img->rows;
-    int least_grad_energy = grad_energies[0];
-    int least_seam_index = 0;
-    // find the index of the seam with the least gradient energy in the seams array
-    for (int i = 1; i < img_copy_cols; i++) {
-        if (grad_energies[i] < least_grad_energy) {
-            least_grad_energy = grad_energies[i];
-            least_seam_index = i;
+static int cheapestAbove(const int *row, int cols, int j) {
+    int best = j;
+    if (j > 0 && row[j - 1] < row[best]) { best = j - 1; }
+    if (j + 1 < cols && row[j + 1] < row[best]) { best = j + 1; }
+    return best;
+}
+
+/* accumulateCost
+ * The dynamic programming step. Turn the energy map, in place, into a cost map
+ * where cost(i, j) is the total energy of the cheapest seam that starts
+ * anywhere in the top row and ends at pixel (i, j):
+ *     cost(0, j) = energy(0, j)
+ *     cost(i, j) = energy(i, j) + min(cost(i-1, j-1), cost(i-1, j), cost(i-1, j+1))
+ * Row i depends only on row i - 1, so one pass from top to bottom fills it.
+ */
+static void accumulateCost(int *cost, int rows, int cols) {
+    for (int i = 1; i < rows; i++) {
+        const int *above = cost + (i - 1) * cols;
+        int *row = cost + i * cols;
+        for (int j = 0; j < cols; j++) {
+            row[j] += above[cheapestAbove(above, cols, j)];
         }
     }
-    // iterate through original image and copy data until the seam with the least gradient energy
-    // then skip over the seam with the least gradient energy and continue copying data
-    for (int i = 0; i < img_rows; i++) {
-        int col_index_to_remove = seams[least_seam_index][i];
-        for (int j = 0; j < col_index_to_remove; j++) {
-            img->data[i * img->cols + j] = img_copy->data[i * img_copy_cols + j];
-        }
-        for (int j = col_index_to_remove + 1; j < img_copy_cols; j++) {
-            img->data[i * img->cols + j - 1] = img_copy->data[i * img_copy_cols + j];
-        }
+}
+
+/* findSeam
+ * Store in seam[i] the column of the least-energy seam in row i. The seam ends
+ * at the cheapest pixel of the bottom row; from there, walk back up to the
+ * upper neighbor each cost was built from.
+ */
+static void findSeam(const int *cost, int rows, int cols, int *seam) {
+    const int *bottom = cost + (rows - 1) * cols;
+    int best = 0;
+    for (int j = 1; j < cols; j++) {
+        if (bottom[j] < bottom[best]) { best = j; }
+    }
+    seam[rows - 1] = best;
+    for (int i = rows - 1; i > 0; i--) {
+        seam[i - 1] = cheapestAbove(cost + (i - 1) * cols, cols, seam[i]);
+    }
+}
+
+/* removeSeam
+ * Delete the element at column seam[i] from each row i of a row-major buffer
+ * of elem_size-byte elements with cols columns, packing it to cols - 1 columns.
+ * Works in place: rows only move toward the front, and row i is written to
+ * memory that ends before row i + 1 begins.
+ */
+static void removeSeam(void *buf, size_t elem_size, int rows, int cols, const int *seam) {
+    unsigned char *bytes = buf;
+    unsigned char *dst = bytes;
+    for (int i = 0; i < rows; i++) {
+        const unsigned char *src = bytes + (size_t) i * cols * elem_size;
+        const size_t left = (size_t) seam[i] * elem_size;
+        const size_t right = (size_t) (cols - seam[i] - 1) * elem_size;
+        memmove(dst, src, left);
+        dst += left;
+        memmove(dst, src + left + elem_size, right);
+        dst += right;
     }
 }
 
 /* carveSeams
- * Operate seam carving instruction for the given number of seams
+ * Remove num_seams vertical seams from img, one at a time. Each pass finds the
+ * connected top-to-bottom path of least total energy and deletes it. Energy is
+ * then recomputed, since removing a seam brings new pixels side by side.
  * Return 0 if successful
  */
 static int carveSeams(Image *img, int num_seams) {
-    // called in seam for carving column and row seams
-    for (int i = 0; i < num_seams; i++) {
-        // create copy of image to store the gradient data
-        Image *grad_img = CopyImage(img);
-        // create copy of image to store original rgb values
-        Image *img_copy = CopyImage(img);
-        // check that both images are valid
-        if (!grad_img || !img_copy) {
-            return 8;
-        }
-        img->cols--;
-        gradient(grad_img);
-        // allocate space for 2D seams array
-        int **seams = malloc(sizeof(int *) * grad_img->cols);
-        if (seams == NULL) {
-            fprintf(stderr, "Memory allocation failed.\n");
-            return 8;
-        }
-        for (int i = 0; i < grad_img->cols; i++) {
-            seams[i] = malloc(sizeof(int) * grad_img->rows);
-            if (seams[i] == NULL) {
-                fprintf(stderr, "Memory allocation failed.\n");
-                return 8;
-            }
-        }
-        // allocate space for gradient energies array
-        int *grad_energies = malloc(sizeof(int) * grad_img->cols);
-        if (grad_energies == NULL) {
-            fprintf(stderr, "Memory allocation failed.\n");
-            return 8;
-        }
-        // loop through seams and gradient energies arrays to initialize with placeholder values
-        for (int i = 0; i < grad_img->cols; i++) {
-            for (int j = 0; j < grad_img->rows; j++) {
-                seams[i][j] = i;
-                grad_energies[i] = 0;
-            }
-        }
-        // create and remove seams from input image
-        createSeamsAndGradEnergies(grad_img, seams, grad_energies);
-        findLeastEnergySeamAndRemove(img, img_copy, seams, grad_energies);
-        // free allocated data for images and arrays
-        for (int i = 0; i < grad_img->cols; i++) {
-            free(seams[i]);
-        }
-        free(seams);
-        free(grad_energies);
-        FreeImage(grad_img);
-        FreeImage(img_copy);
+    if (num_seams <= 0) {
+        return 0;
     }
+    const int rows = img->rows;
+    const size_t img_data_length = (size_t) rows * img->cols;
+    // buffers are sized for the starting width and reused as the image narrows
+    uint8_t *gray = malloc(img_data_length);
+    int *cost = malloc(sizeof(int) * img_data_length);
+    int *seam = malloc(sizeof(int) * rows);
+    if (gray == NULL || cost == NULL || seam == NULL) {
+        fprintf(stderr, "Memory allocation failed.\n");
+        free(gray);
+        free(cost);
+        free(seam);
+        return 8;
+    }
+    // energy is measured on brightness; the gray copy loses each seam too,
+    // so it is computed only once
+    for (size_t i = 0; i < img_data_length; i++) {
+        gray[i] = luma(img->data[i]);
+    }
+    for (int n = 0; n < num_seams; n++) {
+        const int cols = img->cols;
+        computeEnergy(gray, rows, cols, cost);
+        accumulateCost(cost, rows, cols);
+        findSeam(cost, rows, cols, seam);
+        removeSeam(img->data, sizeof(Pixel), rows, cols, seam);
+        removeSeam(gray, sizeof(uint8_t), rows, cols, seam);
+        img->cols--;
+    }
+    free(gray);
+    free(cost);
+    free(seam);
     return 0;
 }
 
 /* seam
- * Simplified version of seam carving, which maintains the aspect ratio when rescaling an image.
+ * Content-aware resize by seam carving: shrink the image to scale_factor_col of
+ * its width and scale_factor_row of its height by repeatedly removing the
+ * least-noticeable seam. Rows are carved as columns of the transposed image.
  * Return 0 if successful.
  */
 int seam(Image *img, float scale_factor_col, float scale_factor_row) {
@@ -432,44 +445,52 @@ int seam(Image *img, float scale_factor_col, float scale_factor_row) {
     return status;
 }
 
-int rescale(Image *img) {
-    
-}
-
 /* blend
- * Blend two given images together.
+ * Blend two given images together. The output is as large as the larger of the
+ * two in each dimension: where both images have a pixel they are mixed by alpha,
+ * where only one does that pixel is copied, and where neither does it is black.
+ * On success *img_blend points to a new image the caller must free.
  * Return 0 if successful
 */
 int blend(Image *img_one, Image *img_two, Image **img_blend, float alpha) {
+    *img_blend = NULL;
     if (alpha < 0 || alpha > 1) {
         fprintf(stderr, "alpha value must be in the range [0, 1]\n");
         return 1;
     }
 
-    int blend_img_cols = imax(img_one->cols, img_two->cols);
-    int blend_img_rows = imax(img_one->rows, img_two->rows);
-    *img_blend = NewImage(blend_img_rows, blend_img_cols);
+    const int blend_img_cols = imax(img_one->cols, img_two->cols);
+    const int blend_img_rows = imax(img_one->rows, img_two->rows);
+    Image *out = NewImage(blend_img_rows, blend_img_cols);
+    if (out == NULL) {
+        fprintf(stderr, "Memory allocation failed.\n");
+        return 8;
+    }
 
     for (int i = 0; i < blend_img_rows; i++) {
         for (int j = 0; j < blend_img_cols; j++) {
-            if (i > img_one->rows || j > img_one->cols) { 
-                (*img_blend)->data[i * blend_img_cols + j] = img_two->data[i * img_two->cols + j];
-            } else if (i > img_two->rows || j > img_two->cols) {
-                (*img_blend)->data[i * blend_img_cols + j] = img_one->data[i * img_one->cols + j];
+            // check each image's own bounds separately: when one image is wider
+            // and the other is taller, some pixels lie in neither image
+            const int in_one = i < img_one->rows && j < img_one->cols;
+            const int in_two = i < img_two->rows && j < img_two->cols;
+            Pixel *dst = &out->data[i * blend_img_cols + j];
+            if (in_one && in_two) {
+                const Pixel p1 = img_one->data[i * img_one->cols + j];
+                const Pixel p2 = img_two->data[i * img_two->cols + j];
+                dst->r = p1.r * alpha + p2.r * (1 - alpha);
+                dst->g = p1.g * alpha + p2.g * (1 - alpha);
+                dst->b = p1.b * alpha + p2.b * (1 - alpha);
+            } else if (in_one) {
+                *dst = img_one->data[i * img_one->cols + j];
+            } else if (in_two) {
+                *dst = img_two->data[i * img_two->cols + j];
             } else {
-                float pix_one_contrib_r = img_one->data[i * img_one->cols + j].r * alpha;
-                float pix_one_contrib_g = img_one->data[i * img_one->cols + j].g * alpha;
-                float pix_one_contrib_b = img_one->data[i * img_one->cols + j].b * alpha;
-                float pix_two_contrib_r = img_two->data[i * img_two->cols + j].r * (1 - alpha);
-                float pix_two_contrib_g = img_two->data[i * img_two->cols + j].g * (1 - alpha);
-                float pix_two_contrib_b = img_two->data[i * img_two->cols + j].b * (1 - alpha);
-                (*img_blend)->data[i * blend_img_cols + j].r = pix_one_contrib_r + pix_two_contrib_r;
-                (*img_blend)->data[i * blend_img_cols + j].g = pix_one_contrib_g + pix_two_contrib_g;
-                (*img_blend)->data[i * blend_img_cols + j].b = pix_one_contrib_b + pix_two_contrib_b;
+                dst->r = dst->g = dst->b = 0;
             }
         }
     }
 
+    *img_blend = out;
     return 0;
 }
 

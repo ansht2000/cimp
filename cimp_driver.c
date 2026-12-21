@@ -10,9 +10,15 @@ void printUsage(const char *prog_name) {
     fprintf(stdout, "  grayscale\n");
     fprintf(stdout, "  binarize <threshold>\n");
     fprintf(stdout, "  crop <x1> <y1> <x2> <y2>\n");
+    fprintf(stdout, "  flip <v|h>\n");
+    fprintf(stdout, "  rotate <l|r>\n");
     fprintf(stdout, "  transpose\n");
     fprintf(stdout, "  gradient\n");
     fprintf(stdout, "  seam <x_scale> <y_scale>\n");
+    fprintf(stdout, "  pointilism\n");
+    fprintf(stdout, "  dither\n");
+    fprintf(stdout, "Blend takes a second input in place of the output file:\n");
+    fprintf(stdout, "  %s <input_file> <input_file_two> blend <output_file> <alpha>\n", prog_name);
 }
 
 /* runImgProcessing
@@ -27,16 +33,15 @@ int runImgProcessing(int argc, char **argv) {
     }
     
     const char *operation = argv[3];
-    FILE *input_file = fopen(argv[1], "r");
-    FILE *input_two;
-    FILE *output_file;
-    if (strcmp(operation, "blend") == 0) {
-        input_two = fopen(argv[2], "r");
-        output_file = fopen(argv[4], "w");
-    } else {
-        output_file = fopen(argv[2], "w");
+    // blend takes a second input in place of the output file, so its output
+    // path is argv[4]: check the count before reading it
+    const int is_blend = strcmp(operation, "blend") == 0;
+    if (is_blend && argc != 6) {
+        fprintf(stderr, "Error: Incorrect number of arguments for blend.\n");
+        return 6;  // Incorrect number of arguments
     }
-    
+    FILE *input_file = fopen(argv[1], "r");
+    FILE *output_file = fopen(is_blend ? argv[4] : argv[2], "w");
 
     Image *img = ReadPPM(input_file);
     if (img == NULL) {
@@ -119,21 +124,31 @@ int runImgProcessing(int argc, char **argv) {
             return 7;  // Invalid arguments for operation
         }
         status = seam(img, x_scale, y_scale);
-    } else if (strcmp(operation, "blend") == 0) {
-        if (argc != 6) {
-            fprintf(stderr, "Error: Incorrect number of arguments for blend.\n");
+    } else if (is_blend) {
+        // argument count was checked before the files were opened
+        FILE *input_two = fopen(argv[2], "r");
+        Image *img_two = input_two ? ReadPPM(input_two) : NULL;
+        if (input_two) {
+            fclose(input_two);
+        }
+        if (img_two == NULL) {
+            fprintf(stderr, "Error: Unable to open second input file or read as PPM.\n");
             FreeImage(img);
             fclose(input_file);
             fclose(output_file);
-            return 6;  // Incorrect number of arguments
+            return 2;  // Input file I/O error or cannot read as PPM
         }
         float alpha = atof(argv[5]);
-        Image *img_two = ReadPPM(input_two);
-        Image *img_blend;
+        Image *img_blend = NULL;
         status = blend(img, img_two, &img_blend, alpha);
+        FreeImage(img_two);
         FreeImage(img);
+        if (status != 0) {
+            fclose(input_file);
+            fclose(output_file);
+            return status;
+        }
         img = img_blend;
-
     } else if (strcmp(operation, "pointilism") == 0) {
         if (argc != 4) {
             fprintf(stderr, "Error: Incorrect number of arguments for pointilism.\n");
@@ -145,7 +160,7 @@ int runImgProcessing(int argc, char **argv) {
         status = pointilism(img);
     } else if (strcmp(operation, "dither") == 0) {
         if (argc != 4) {
-            fprintf(stderr, "Error: Incorrect number of arguments for pointilism.\n");
+            fprintf(stderr, "Error: Incorrect number of arguments for dither.\n");
             FreeImage(img);
             fclose(input_file);
             fclose(output_file);
@@ -154,7 +169,7 @@ int runImgProcessing(int argc, char **argv) {
         status = dither(img);
     } else if (strcmp(operation, "flip") == 0) {
         if (argc != 5) {
-            fprintf(stderr, "Error: Incorrect number of arguments for pointilism.\n");
+            fprintf(stderr, "Error: Incorrect number of arguments for flip.\n");
             FreeImage(img);
             fclose(input_file);
             fclose(output_file);
@@ -164,7 +179,7 @@ int runImgProcessing(int argc, char **argv) {
         status = flip(img, axis);
     } else if (strcmp(operation, "rotate") == 0) {
         if (argc != 5) {
-            fprintf(stderr, "Error: Incorrect number of arguments for pointilism.\n");
+            fprintf(stderr, "Error: Incorrect number of arguments for rotate.\n");
             FreeImage(img);
             fclose(input_file);
             fclose(output_file);
@@ -174,7 +189,7 @@ int runImgProcessing(int argc, char **argv) {
         status = rotate(img, direction);
     } else if (strcmp(operation, "transpose") == 0) {
         if (argc != 4) {
-            fprintf(stderr, "Error: Incorrect number of arguments for gradient.\n");
+            fprintf(stderr, "Error: Incorrect number of arguments for transpose.\n");
             FreeImage(img);
             fclose(input_file);
             fclose(output_file);
