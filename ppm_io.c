@@ -97,6 +97,7 @@ Image* ReadPPM(FILE *fp) {
   int num_pixels_read = (int) fread(im->data, sizeof(Pixel), (im->rows) * (im->cols), fp);
   if (num_pixels_read != (im->rows) * (im->cols)) {
     fprintf(stderr, "Error:ppm_io - failed to read data from file with size %d (read %d)!\n", (im->rows) * (im->cols), num_pixels_read);
+    free(im->data);
     free(im);
     return NULL;
   }
